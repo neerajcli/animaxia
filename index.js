@@ -3,6 +3,9 @@ const mongoose = require('mongoose');
 const { createCanvas, loadImage } = require('canvas');
 const express = require("express");
 const crypto = require("crypto");
+const path = require('path');
+
+require('dotenv').config();
 
 const client = new Client({
     intents: [
@@ -17,10 +20,19 @@ const client = new Client({
     ]
 });
 
-const DISCORD_TOKEN = "YOUR BOT TOKEN HERE";
-const MONGODB_URI = "MONGODB CONNECTION STRING HERE";
-const TOPGG_WEBHOOK_SECRET = "TOPGG SECRET HERE";
+const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
+const MONGODB_URI = process.env.MONGODB_URI;
+const TOPGG_WEBHOOK_SECRET = process.env.TOPGG_WEBHOOK_SECRET;
 
+const ALLOWED_TOURNEY_GUILDS = new Set([
+    "780446654062264342",
+    "498898363350253569",
+    "1262760081041395793"
+])
+const ALLOWED_OTHERS_GUILDS = new Set([
+    "780446654062264342",
+    "498898363350253569"
+])
 const BANNED_WORDS = ['nigga', 'nibba', 'gga', 'nigger', 'wigger', 'ass', 'fuck'];
 const KEYBOARD_CHARS_REGEX = /[A-Za-z0-9 *&|.,_#$%=+:;-]/;
 const TARGET_GUILD_ID = '498898363350253569';
@@ -52,8 +64,9 @@ const INVITE_TRACK_GUILD_ID = '498898363350253569';
 const INVITE_LOG_CHANNEL_ID = '522005174076833792';
 const PREFIX = "!";
 const EMBED_COLOR = 0x9b5cff;
-const TOURNAMENT_ORGANISER_ROLE_ID = "778855335632699432";
-const TOURNAMENT_PLAYER_ROLE_ID = "1558178150796496997";
+const TOURNAMENT_ORGANISER_ROLE_ID = "1576872264211890177";
+const TOURNAMENT_PLAYER_ROLE_ID = "1576871851634856058";
+const PROFILE_SCREENSHOT_CHANNEL_ID = "1576619546624794767";
 const EMBED_DESCRIPTION_LIMIT = 3500;
 const guildLocks = new Map();
 
@@ -81,6 +94,7 @@ const guildSettingsSchema = new mongoose.Schema({
 const matchSchema = new mongoose.Schema({
     id: { type: String, required: true },
     tournamentId: { type: String, required: true },
+    bracket: { type: String, enum: ["W", "L", "GF"], default: "W" },
     round: { type: Number, required: true },
     player1: { type: String, default: null },
     player2: { type: String, default: null },
@@ -91,17 +105,30 @@ const matchSchema = new mongoose.Schema({
     completedAt: { type: Number, default: null }
 }, { _id: false });
 
+const playerModeSchema = new mongoose.Schema({
+    userId: { type: String, required: true },
+    mode: { type: String, enum: ["manual", "td"], required: true }
+}, { _id: false });
+
 const tournamentSchema = new mongoose.Schema({
     id: { type: String, required: true },
     guildId: { type: String, required: true },
     name: { type: String, required: true },
+    type: { type: String, enum: ["SE", "DE"], default: "SE" },
     channelId: { type: String, default: null },
     hostId: { type: String, required: true },
     maxPlayers: { type: Number, required: true },
     players: { type: [String], default: [] },
     disqualified: { type: [String], default: [] },
+    playerModes: { type: [playerModeSchema], default: [] },
     matches: { type: [matchSchema], default: [] },
     currentRound: { type: Number, default: 0 },
+    losersRound: { type: Number, default: 0 },
+    grandFinalRound: { type: Number, default: 0 },
+    winnersFinished: { type: Boolean, default: false },
+    losersFinished: { type: Boolean, default: false },
+    winnersChampion: { type: String, default: null },
+    losersChampion: { type: String, default: null },
     winner: { type: String, default: null },
     status: {
         type: String,
@@ -123,10 +150,20 @@ const counterSchema = new mongoose.Schema({
     seq: { type: Number, default: 0 }
 }, { versionKey: false });
 
+const tournamentBanSchema = new mongoose.Schema({
+    guildId: { type: String, required: true },
+    userId: { type: String, required: true },
+    bannedBy: { type: String, required: true },
+    bannedAt: { type: Number, default: () => Date.now() }
+}, { versionKey: false });
+
+tournamentBanSchema.index({ guildId: 1, userId: 1 }, { unique: true });
+
 const UserStats = mongoose.model("UserStats", userStatsSchema);
 const GuildSettings = mongoose.model("GuildSettings", guildSettingsSchema);
 const Tournament = mongoose.model("Tournament", tournamentSchema);
 const Counter = mongoose.model("Counter", counterSchema);
+const TournamentBan = mongoose.model("TournamentBan", tournamentBanSchema);
 
 async function ensureUserInitialized(userId, guildId) {
     await UserStats.updateOne(
@@ -194,6 +231,7 @@ async function getNextTournamentId(guildId) {
 }
 
 async function getNextMatchIds(guildId, count) {
+    if (count <= 0) return [];
     const last = await nextSequence(`match:${guildId}`, count);
     return Array.from({ length: count }, (_, i) => `M${String(last - count + 1 + i).padStart(4, "0")}`);
 }
@@ -219,6 +257,10 @@ function getUserIdFromMention(value) {
     return match ? match[1] : null;
 }
 
+function parseUserId(value) {
+    return getUserIdFromMention(value) || (/^\d{17,20}$/.test(value || "") ? value : null);
+}
+
 async function formatUser(guild, userId) {
     try {
         const member = await guild.members.fetch(userId);
@@ -240,7 +282,10 @@ async function formatUsers(guild, userIds) {
 async function addPlayerRole(guild, userId) {
     const member = await guild.members.fetch(userId).catch(() => null);
     if (!member) return;
-    await member.roles.add(TOURNAMENT_PLAYER_ROLE_ID).catch(err => {
+    const playerRoleId = member.guild.id === "498898363350253569"
+        ? "1558178150796496997"
+        : TOURNAMENT_PLAYER_ROLE_ID;
+    await member.roles.add(playerRoleId).catch(err => {
         console.error(`Failed to add tournament player role to ${userId}:`, err.message);
     });
 }
@@ -254,9 +299,25 @@ async function removePlayerRole(guild, userId) {
     if (stillPlaying) return;
     const member = await guild.members.fetch(userId).catch(() => null);
     if (!member) return;
-    await member.roles.remove(TOURNAMENT_PLAYER_ROLE_ID).catch(err => {
+    const playerRoleId = member.guild.id === "498898363350253569"
+        ? "1558178150796496997"
+        : TOURNAMENT_PLAYER_ROLE_ID;
+    await member.roles.remove(playerRoleId).catch(err => {
         console.error(`Failed to remove tournament player role from ${userId}:`, err.message);
     });
+}
+
+async function removeTournamentRoles(guild, tournament) {
+    const userIds = [...new Set([...tournament.players, ...(tournament.disqualified || [])])];
+    await Promise.allSettled(userIds.map(userId => removePlayerRole(guild, userId)));
+}
+
+function canManageBans(member) {
+    return member.permissions.has(PermissionFlagsBits.Administrator);
+}
+
+async function isTournamentBanned(guildId, userId) {
+    return Boolean(await TournamentBan.exists({ guildId, userId }));
 }
 
 function successEmbed(title, description) {
@@ -323,20 +384,221 @@ async function replyEmbed(message, embed) {
     return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
 }
 
+function getType(tournament) {
+    return tournament.type === "DE" ? "DE" : "SE";
+}
+
+function isDE(tournament) {
+    return getType(tournament) === "DE";
+}
+
+function getBracket(match) {
+    return match.bracket || "W";
+}
+
+function typeName(tournament) {
+    return isDE(tournament) ? "Double Elimination" : "Single Elimination";
+}
+
+function roundLabel(tournament, bracket, round) {
+    if (!isDE(tournament)) return `Round ${round}`;
+    if (bracket === "GF") return round === 2 ? "Grand Final Reset" : "Grand Final";
+    if (bracket === "L") return `Losers Round ${round}`;
+    return `Winners Round ${round}`;
+}
+
+const STATUS_LABELS = {
+    registration: "Registration Open",
+    registration_closed: "Registration Closed",
+    completed: "Completed",
+    cancelled: "Cancelled"
+};
+
+function describeStatus(tournament) {
+    if (tournament.status !== "active") return STATUS_LABELS[tournament.status] || tournament.status;
+    if (!isDE(tournament)) return `Round ${tournament.currentRound}`;
+    const parts = [];
+    if (!tournament.winnersFinished) parts.push(`Winners R${tournament.currentRound}`);
+    if (!tournament.losersFinished && (tournament.losersRound || 0) > 0) parts.push(`Losers R${tournament.losersRound}`);
+    if ((tournament.grandFinalRound || 0) > 0) {
+        parts.push(tournament.grandFinalRound === 2 ? "Grand Final Reset" : "Grand Final");
+    }
+    return parts.join(" • ") || "In progress";
+}
+
+function parseDriveMode(value) {
+    const v = (value || "").toLowerCase();
+    return v === "manual" || v === "td" ? v : null;
+}
+
+function modeLabel(mode) {
+    if (mode === "td") return "TD";
+    if (mode === "manual") return "Manual";
+    return null;
+}
+
+function getPlayerMode(tournament, userId) {
+    const entry = (tournament.playerModes || []).find(e => e.userId === userId);
+    return entry ? entry.mode : null;
+}
+
+function modeTag(tournament, userId) {
+    const label = modeLabel(getPlayerMode(tournament, userId));
+    return label ? ` [${label}]` : "";
+}
+
+function setPlayerMode(tournament, userId, mode) {
+    tournament.playerModes = (tournament.playerModes || []).filter(e => e.userId !== userId);
+    if (mode) tournament.playerModes.push({ userId, mode });
+}
+
+function removePlayerMode(tournament, userId) {
+    tournament.playerModes = (tournament.playerModes || []).filter(e => e.userId !== userId);
+}
+
+function pairPlayersByMode(tournament, ids, sideOf = () => 0) {
+    const pairs = [];
+    const pairWithin = list => {
+        const a = shuffle(list.filter(id => sideOf(id) === 0));
+        const b = shuffle(list.filter(id => sideOf(id) !== 0));
+        while (a.length > 0 && b.length > 0) pairs.push([a.pop(), b.pop()]);
+        const rest = shuffle([...a, ...b]);
+        while (rest.length > 1) pairs.push([rest.pop(), rest.pop()]);
+        return rest;
+    };
+    const groups = new Map();
+    for (const id of ids) {
+        const key = getPlayerMode(tournament, id) || "none";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(id);
+    }
+    const cross = [];
+    for (const list of groups.values()) cross.push(...pairWithin(list));
+    const leftover = pairWithin(cross);
+    return { pairs, leftover: leftover[0] || null };
+}
+
+function chooseByePlayers(tournament, players, byeCount) {
+    if (byeCount <= 0) return [];
+    const groups = new Map();
+    for (const id of shuffle(players)) {
+        const key = getPlayerMode(tournament, id) || "none";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(id);
+    }
+    const byes = [];
+    for (const list of shuffle([...groups.values()].filter(l => l.length % 2 === 1))) {
+        if (byes.length < byeCount) byes.push(list.pop());
+    }
+    while (byes.length < byeCount) {
+        const candidates = [...groups.values()].filter(l => l.length >= 2);
+        if (candidates.length === 0) break;
+        const list = candidates[Math.floor(Math.random() * candidates.length)];
+        byes.push(list.pop());
+        if (byes.length < byeCount) byes.push(list.pop());
+    }
+    if (byes.length < byeCount) {
+        const remaining = shuffle([...groups.values()].flat());
+        while (byes.length < byeCount && remaining.length > 0) byes.push(remaining.pop());
+    }
+    return byes;
+}
+
+function getRoundMatches(tournament, roundNumber, bracket = "W") {
+    return tournament.matches.filter(match => getBracket(match) === bracket && match.round === roundNumber);
+}
+
+function getRoundWinners(tournament, roundNumber, bracket = "W") {
+    const disqualified = tournament.disqualified || [];
+    const winners = getRoundMatches(tournament, roundNumber, bracket)
+        .filter(match => match.status === "completed" && match.winner && !disqualified.includes(match.winner))
+        .map(match => match.winner);
+    return [...new Set(winners)];
+}
+
+function getRoundLosers(tournament, roundNumber) {
+    const disqualified = tournament.disqualified || [];
+    const losers = [];
+    for (const match of getRoundMatches(tournament, roundNumber, "W")) {
+        if (match.status !== "completed" || match.resultType !== "normal" || !match.winner) continue;
+        const loserId = match.player1 === match.winner ? match.player2 : match.player1;
+        if (loserId && !disqualified.includes(loserId)) losers.push(loserId);
+    }
+    return [...new Set(losers)];
+}
+
+function isBracketRoundComplete(tournament, roundNumber, bracket = "W") {
+    const matches = getRoundMatches(tournament, roundNumber, bracket);
+    return matches.length > 0 && matches.every(match => match.status === "completed");
+}
+
+function isLosersRoundDone(tournament, roundNumber) {
+    return getRoundMatches(tournament, roundNumber, "L").every(match => match.status === "completed");
+}
+
+function isWinnersRoundResolved(tournament, roundNumber) {
+    const matches = getRoundMatches(tournament, roundNumber, "W");
+    if (matches.length === 0) return Boolean(tournament.winnersFinished);
+    return matches.every(match => match.status === "completed");
+}
+
+function getMaxWinnersRound(tournament) {
+    let max = 0;
+    for (const match of tournament.matches) {
+        if (getBracket(match) === "W" && match.round > max) max = match.round;
+    }
+    return max;
+}
+
+function getLastLosersDropRound(tournament) {
+    const maxW = getMaxWinnersRound(tournament);
+    return maxW >= 2 ? 2 * (maxW - 1) : 1;
+}
+
+function getDropSourceRound(losersRound) {
+    if (losersRound === 1) return 1;
+    if (losersRound % 2 === 0) return losersRound / 2 + 1;
+    return null;
+}
+
+function liveChampion(tournament, championId) {
+    if (!championId) return null;
+    return (tournament.disqualified || []).includes(championId) ? null : championId;
+}
+
+function isMatchActive(tournament, match) {
+    const bracket = getBracket(match);
+    if (bracket === "L") return match.round === (tournament.losersRound || 0);
+    if (bracket === "GF") return match.round === (tournament.grandFinalRound || 0);
+    return match.round === tournament.currentRound;
+}
+
+function getActiveMatches(tournament) {
+    return tournament.matches.filter(match => isMatchActive(tournament, match));
+}
+
+function isMatchLocked(tournament, match) {
+    if (!isDE(tournament)) return false;
+    const bracket = getBracket(match);
+    if (bracket === "W") return Boolean(tournament.winnersFinished);
+    if (bracket === "L") return Boolean(tournament.losersFinished);
+    return false;
+}
+
 async function createRound(tournament, players, roundNumber) {
-    const shuffledPlayers = shuffle(players);
-    const bracketSize = nextPowerOfTwo(shuffledPlayers.length);
-    const byeCount = bracketSize - shuffledPlayers.length;
-    const byePlayers = shuffledPlayers.slice(0, byeCount);
-    const pairedPlayers = shuffledPlayers.slice(byeCount);
-    const pairCount = pairedPlayers.length / 2;
-    const matchIds = await getNextMatchIds(tournament.guildId, byePlayers.length + pairCount);
+    const bracketSize = nextPowerOfTwo(players.length);
+    const byeCount = bracketSize - players.length;
+    const byePlayers = chooseByePlayers(tournament, players, byeCount);
+    const byeSet = new Set(byePlayers);
+    const { pairs } = pairPlayersByMode(tournament, players.filter(id => !byeSet.has(id)));
+    const matchIds = await getNextMatchIds(tournament.guildId, byePlayers.length + pairs.length);
     const newMatches = [];
     let idIndex = 0;
     for (const player of byePlayers) {
         newMatches.push({
             id: matchIds[idIndex++],
             tournamentId: tournament.id,
+            bracket: "W",
             round: roundNumber,
             player1: player,
             player2: null,
@@ -347,13 +609,14 @@ async function createRound(tournament, players, roundNumber) {
             completedAt: Date.now()
         });
     }
-    for (let i = 0; i < pairedPlayers.length; i += 2) {
+    for (const [pairPlayer1, pairPlayer2] of pairs) {
         newMatches.push({
             id: matchIds[idIndex++],
             tournamentId: tournament.id,
+            bracket: "W",
             round: roundNumber,
-            player1: pairedPlayers[i],
-            player2: pairedPlayers[i + 1],
+            player1: pairPlayer1,
+            player2: pairPlayer2,
             winner: null,
             status: "pending",
             resultType: null,
@@ -363,45 +626,184 @@ async function createRound(tournament, players, roundNumber) {
     }
     tournament.matches.push(...newMatches);
     tournament.currentRound = roundNumber;
-    await saveTournament(tournament);
     return newMatches;
 }
 
-function getRoundMatches(tournament, roundNumber) {
-    return tournament.matches.filter(match => match.round === roundNumber);
+async function createLosersRound(tournament, roundNumber, survivors, dropIns) {
+    const survivorSet = new Set(survivors);
+    const { pairs, leftover: byePlayer } = pairPlayersByMode(
+        tournament,
+        [...survivors, ...dropIns],
+        id => survivorSet.has(id) ? 0 : 1
+    );
+    const matchIds = await getNextMatchIds(tournament.guildId, pairs.length + (byePlayer ? 1 : 0));
+    const newMatches = [];
+    let idIndex = 0;
+    if (byePlayer) {
+        newMatches.push({
+            id: matchIds[idIndex++],
+            tournamentId: tournament.id,
+            bracket: "L",
+            round: roundNumber,
+            player1: byePlayer,
+            player2: null,
+            winner: byePlayer,
+            status: "completed",
+            resultType: "bye",
+            createdAt: Date.now(),
+            completedAt: Date.now()
+        });
+    }
+    for (const [p1, p2] of pairs) {
+        newMatches.push({
+            id: matchIds[idIndex++],
+            tournamentId: tournament.id,
+            bracket: "L",
+            round: roundNumber,
+            player1: p1,
+            player2: p2,
+            winner: null,
+            status: "pending",
+            resultType: null,
+            createdAt: Date.now(),
+            completedAt: null
+        });
+    }
+    tournament.matches.push(...newMatches);
+    tournament.losersRound = roundNumber;
+    return newMatches;
 }
 
-function getRoundWinners(tournament, roundNumber) {
-    return getRoundMatches(tournament, roundNumber)
-        .filter(match => match.status === "completed" && match.winner)
-        .map(match => match.winner);
+async function createGrandFinalMatch(tournament, roundNumber, player1, player2) {
+    const [id] = await getNextMatchIds(tournament.guildId, 1);
+    const match = {
+        id,
+        tournamentId: tournament.id,
+        bracket: "GF",
+        round: roundNumber,
+        player1,
+        player2,
+        winner: null,
+        status: "pending",
+        resultType: null,
+        createdAt: Date.now(),
+        completedAt: null
+    };
+    tournament.matches.push(match);
+    tournament.grandFinalRound = roundNumber;
+    return match;
 }
 
-function isRoundComplete(tournament, roundNumber) {
-    const matches = getRoundMatches(tournament, roundNumber);
-    return matches.length > 0 && matches.every(match => match.status === "completed");
+function finishTournament(tournament, winnerId, events) {
+    tournament.status = "completed";
+    tournament.winner = winnerId || null;
+    tournament.completedAt = Date.now();
+    events.push(winnerId ? { type: "winner", winner: winnerId } : { type: "noWinner" });
 }
 
-async function advanceTournament(tournament) {
+async function advanceSingleElimination(tournament) {
     const currentRound = tournament.currentRound;
-    if (!isRoundComplete(tournament, currentRound)) return null;
-    const winners = getRoundWinners(tournament, currentRound);
-    if (winners.length === 1) {
-        tournament.status = "completed";
-        tournament.winner = winners[0];
-        tournament.completedAt = Date.now();
+    if (!isBracketRoundComplete(tournament, currentRound, "W")) return [];
+    const winners = getRoundWinners(tournament, currentRound, "W");
+    const events = [];
+    if (winners.length <= 1) {
+        finishTournament(tournament, winners[0] || null, events);
         await saveTournament(tournament);
-        return { type: "winner", winner: winners[0] };
+        return events;
     }
     const nextRound = currentRound + 1;
     const matches = await createRound(tournament, winners, nextRound);
-    return { type: "nextRound", round: nextRound, matches };
+    await saveTournament(tournament);
+    return [{ type: "nextRound", bracket: "W", round: nextRound, matches }];
 }
 
-async function formatMatch(guild, match) {
+async function advanceLosersBracket(tournament, events) {
+    let changed = false;
+    while (!tournament.losersFinished) {
+        const previous = tournament.losersRound || 0;
+        if (previous > 0 && !isLosersRoundDone(tournament, previous)) break;
+        const survivors = previous > 0 ? getRoundWinners(tournament, previous, "L") : [];
+        if (tournament.winnersFinished && previous >= getLastLosersDropRound(tournament) && survivors.length <= 1) {
+            tournament.losersFinished = true;
+            tournament.losersChampion = survivors[0] || null;
+            changed = true;
+            break;
+        }
+        const round = previous + 1;
+        const sourceRound = getDropSourceRound(round);
+        let dropIns = [];
+        if (sourceRound !== null) {
+            if (!isWinnersRoundResolved(tournament, sourceRound)) break;
+            dropIns = getRoundLosers(tournament, sourceRound);
+        }
+        const matches = await createLosersRound(tournament, round, survivors, dropIns);
+        changed = true;
+        if (matches.length > 0) {
+            events.push({ type: "nextRound", bracket: "L", round, matches });
+        }
+    }
+    return changed;
+}
+
+async function advanceGrandFinal(tournament, events) {
+    const winnersChamp = liveChampion(tournament, tournament.winnersChampion);
+    const losersChamp = liveChampion(tournament, tournament.losersChampion);
+    const gfRound = tournament.grandFinalRound || 0;
+    if (gfRound === 0) {
+        if (winnersChamp && losersChamp) {
+            const match = await createGrandFinalMatch(tournament, 1, winnersChamp, losersChamp);
+            events.push({ type: "nextRound", bracket: "GF", round: 1, matches: [match] });
+            return true;
+        }
+        finishTournament(tournament, winnersChamp || losersChamp || null, events);
+        return true;
+    }
+    if (!isBracketRoundComplete(tournament, gfRound, "GF")) return false;
+    const match = getRoundMatches(tournament, gfRound, "GF")[0];
+    if (!match.winner) {
+        finishTournament(tournament, null, events);
+        return true;
+    }
+    finishTournament(tournament, match.winner, events);
+    return true;
+}
+
+async function advanceDoubleElimination(tournament) {
+    const events = [];
+    let progressed = true;
+    while (progressed && tournament.status === "active") {
+        progressed = false;
+        if (!tournament.winnersFinished && isBracketRoundComplete(tournament, tournament.currentRound, "W")) {
+            const winners = getRoundWinners(tournament, tournament.currentRound, "W");
+            if (winners.length <= 1) {
+                tournament.winnersFinished = true;
+                tournament.winnersChampion = winners[0] || null;
+            } else {
+                const matches = await createRound(tournament, winners, tournament.currentRound + 1);
+                events.push({ type: "nextRound", bracket: "W", round: tournament.currentRound, matches });
+            }
+            progressed = true;
+        }
+        if (!tournament.losersFinished && await advanceLosersBracket(tournament, events)) {
+            progressed = true;
+        }
+        if (tournament.winnersFinished && tournament.losersFinished) {
+            if (await advanceGrandFinal(tournament, events)) progressed = true;
+        }
+    }
+    await saveTournament(tournament);
+    return events;
+}
+
+async function advanceTournament(tournament) {
+    if (isDE(tournament)) return advanceDoubleElimination(tournament);
+    return advanceSingleElimination(tournament);
+}
+
+async function formatMatch(guild, match, tournament = null) {
     const [player1, player2] = await Promise.all([
-        match.player1 ? formatUser(guild, match.player1) : Promise.resolve("**BYE**"),
-        match.player2 ? formatUser(guild, match.player2) : Promise.resolve("**BYE**")
+        match.player1 ? formatUser(guild, match.player1).then(u => u + (tournament ? modeTag(tournament, match.player1) : "")) : Promise.resolve("**BYE**"),
+        match.player2 ? formatUser(guild, match.player2).then(u => u + (tournament ? modeTag(tournament, match.player2) : "")) : Promise.resolve("**BYE**")
     ]);
     let result;
     if (match.resultType === "bye") {
@@ -419,23 +821,32 @@ async function formatMatch(guild, match) {
 }
 
 async function createTournament(message, args) {
-    if (!message.member.roles.cache.has(TOURNAMENT_ORGANISER_ROLE_ID)) {
-        return replyEmbed(message, errorEmbed("You need the **Tournament Organiser** role to create a tournament."));
+    const requiredRoleId = message.guild.id === "498898363350253569"
+        ? "778855335632699432"
+        : TOURNAMENT_ORGANISER_ROLE_ID;
+    if (!message.member.roles.cache.has(requiredRoleId)) {
+        return replyEmbed(message, errorEmbed("You dont have the required role to create tournaments."));
     }
-    if (args.length < 2) {
-        return replyEmbed(message, errorEmbed(
-            "Usage: `!tournament create <max_players> <name>`\n\nExample: `!tournament create 16 Valorant Cup`"
-        ));
+    const usage = "Usage: `!tournament create <SE|DE> <max_players> <name>`\n\n" +
+        "`SE` = Single Elimination, `DE` = Double Elimination\n\n" +
+        "Example: `!tournament create DE 16 Valorant Cup`";
+    if (args.length < 3) {
+        return replyEmbed(message, errorEmbed(usage));
     }
-    const maxPlayers = Number(args[0]);
+    const type = args[0].toUpperCase();
+    if (type !== "SE" && type !== "DE") {
+        return replyEmbed(message, errorEmbed(`Tournament type must be \`SE\` or \`DE\`.\n\n${usage}`));
+    }
+    const maxPlayers = Number(args[1]);
     if (!Number.isInteger(maxPlayers) || maxPlayers < 2) {
         return replyEmbed(message, errorEmbed("Maximum players must be a whole number of at least 2."));
     }
-    const name = args.slice(1).join(" ");
+    const name = args.slice(2).join(" ");
     const tournamentId = await getNextTournamentId(message.guild.id);
     const tournament = {
         id: tournamentId,
         name,
+        type,
         guildId: message.guild.id,
         channelId: message.channel.id,
         hostId: message.author.id,
@@ -444,6 +855,12 @@ async function createTournament(message, args) {
         disqualified: [],
         matches: [],
         currentRound: 0,
+        losersRound: 0,
+        grandFinalRound: 0,
+        winnersFinished: false,
+        losersFinished: false,
+        winnersChampion: null,
+        losersChampion: null,
         winner: null,
         status: "registration",
         createdAt: Date.now(),
@@ -459,22 +876,67 @@ async function createTournament(message, args) {
         .setDescription(`**${name}**`)
         .addFields(
             { name: "Tournament ID", value: `\`${tournamentId}\``, inline: true },
+            { name: "Type", value: typeName(tournament), inline: true },
             { name: "Host", value: host, inline: true },
             { name: "Players", value: `0/${maxPlayers}`, inline: true },
-            { name: "Registration", value: `Use \`!tournament register ${tournamentId}\``, inline: false }
+            { name: "Registration", value: `Use \`!tournament register ${tournamentId} <manual|td>\` with a screenshot of your game profile attached. Don't use \`<>\`.`, inline: false }
         )
         .setTimestamp();
     return replyEmbed(message, embed);
 }
 
+function getProfileScreenshot(message) {
+    return message.attachments.find(a =>
+        (a.contentType && a.contentType.startsWith("image/")) ||
+        /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(a.name || a.url || "")
+    ) || null;
+}
+
+async function postProfileScreenshot(message, tournament, playerId, attachment, mode) {
+    const screenshotChannelId = message.guild.id === "498898363350253569"
+        ? "1558176802172829807"
+        : PROFILE_SCREENSHOT_CHANNEL_ID;
+    const channel = await message.guild.channels.fetch(screenshotChannelId).catch(() => null);
+    const ext = (attachment.name || "").match(/\.(png|jpe?g|webp|gif)$/i)?.[0] || ".png";
+    const fileName = `profile-${playerId}${ext}`;
+    const file = new AttachmentBuilder(attachment.url, { name: fileName });
+    const player = await formatUser(message.guild, playerId);
+    const embed = new EmbedBuilder()
+        .setColor(EMBED_COLOR)
+        .setTitle("Tournament Profile Screenshot")
+        .addFields(
+            { name: "Player", value: player, inline: true },
+            { name: "Tournament", value: `${tournament.name} (\`${tournament.id}\`)`, inline: true },
+            { name: "Driving Mode", value: modeLabel(mode) || "Unknown", inline: true }
+        )
+        .setImage(`attachment://${fileName}`)
+        .setTimestamp();
+    if (playerId !== message.author.id) {
+        embed.addFields({ name: "Registered By", value: await formatUser(message.guild, message.author.id), inline: true });
+    }
+    await channel.send({ embeds: [embed], files: [file], allowedMentions: { parse: [] } });
+}
+
 async function registerPlayer(message, args) {
-    if (!args[0]) {
-        return replyEmbed(message, errorEmbed("Usage: `!tournament register <tournament_id> [@player]`"));
+    const usage = "Usage: `!tournament register <tournament_id> <manual|td>`\n\n" +
+        "Choose your driving mode (`manual` or `td`) and attach a screenshot of your profile to the message.";
+    if (!args[0] || !args[1]) {
+        return replyEmbed(message, errorEmbed(usage));
+    }
+    const mode = parseDriveMode(args[1]);
+    if (!mode) {
+        return replyEmbed(message, errorEmbed(`Driving mode must be \`manual\` or \`td\`.\n\n${usage}`));
     }
     const tournament = await getTournament(message.guild.id, args[0].toUpperCase());
     if (!tournament) return replyEmbed(message, errorEmbed("Tournament not found."));
     const isHost = tournament.hostId === message.author.id;
-    const registeringOther = Boolean(args[1]);
+    let playerId = message.author.id;
+    if (args[2]) {
+        const mentionedId = getUserIdFromMention(args[2]);
+        if (!mentionedId) return replyEmbed(message, errorEmbed("Please mention a valid Discord user."));
+        playerId = mentionedId;
+    }
+    const registeringOther = playerId !== message.author.id;
     if (registeringOther && !isHost) {
         return replyEmbed(message, errorEmbed("Only the tournament host can register another player."));
     }
@@ -486,11 +948,6 @@ async function registerPlayer(message, args) {
             : "Registration is closed for this tournament.";
         return replyEmbed(message, errorEmbed(message_));
     }
-    let playerId = message.author.id;
-    if (registeringOther) {
-        playerId = getUserIdFromMention(args[1]);
-        if (!playerId) return replyEmbed(message, errorEmbed("Please mention a valid Discord user."));
-    }
     if (tournament.disqualified?.includes(playerId)) {
         const user = await formatUser(message.guild, playerId);
         return replyEmbed(message, errorEmbed(`${user} has been disqualified from this tournament and cannot register.`));
@@ -499,16 +956,38 @@ async function registerPlayer(message, args) {
         const user = await formatUser(message.guild, playerId);
         return replyEmbed(message, errorEmbed(`${user} is already registered.`));
     }
+    if (await isTournamentBanned(message.guild.id, playerId)) {
+        const user = await formatUser(message.guild, playerId);
+        return replyEmbed(message, errorEmbed(`${user} is banned from tournaments and cannot register.`));
+    }
     if (tournament.players.length >= tournament.maxPlayers) {
         return replyEmbed(message, errorEmbed("This tournament is already full."));
     }
+    const screenshot = getProfileScreenshot(message);
+    if (!registeringOther && !screenshot) {
+        return replyEmbed(message, errorEmbed(
+            "You must attach a screenshot of your profile to the registration message.\n\n" +
+            `Usage: \`!tournament register ${tournament.id} [manual|td]\` with an image attached.`
+        ));
+    }
+    if (screenshot) {
+        try {
+            await postProfileScreenshot(message, tournament, playerId, screenshot, mode);
+        } catch (err) {
+            console.error("Failed to post profile screenshot:", err);
+            return replyEmbed(message, errorEmbed(
+                "Could not post your profile screenshot, so the registration was not completed. Please try again or contact the host."
+            ));
+        }
+    }
     tournament.players.push(playerId);
+    setPlayerMode(tournament, playerId, mode);
     await saveTournament(tournament);
     await addPlayerRole(message.guild, playerId);
     const user = await formatUser(message.guild, playerId);
     return replyEmbed(message, successEmbed(
         "Player Registered",
-        `${user} has been registered for **${tournament.name}**.\n\nPlayers: **${tournament.players.length}/${tournament.maxPlayers}**`
+        `${user} has been registered for **${tournament.name}**.\n\nDriving mode: **${modeLabel(mode)}**\nPlayers: **${tournament.players.length}/${tournament.maxPlayers}**`
     ));
 }
 
@@ -525,6 +1004,7 @@ async function leaveTournament(message, args) {
         return replyEmbed(message, errorEmbed("You are not registered for this tournament."));
     }
     tournament.players = tournament.players.filter(p => p !== message.author.id);
+    removePlayerMode(tournament, message.author.id);
     await saveTournament(tournament);
     await removePlayerRole(message.guild, message.author.id);
     return replyEmbed(message, successEmbed(
@@ -574,17 +1054,12 @@ async function showParticipants(message, args) {
     const usernames = await formatUsers(message.guild, tournament.players);
     const lines = tournament.players.map((player, i) => {
         const isDQ = tournament.disqualified?.includes(player);
-        return `${i + 1}. ${usernames[i]}${isDQ ? " **Disqualified**" : ""}`;
+        return `${i + 1}. ${usernames[i]}${modeTag(tournament, player)}${isDQ ? " **Disqualified**" : ""}`;
     });
     const pages = buildPagesFromLines(lines, `${tournament.name} - Participants`);
     pages[0].description = `**Players:** ${tournament.players.length}/${tournament.maxPlayers}\n\n${pages[0].description}`;
     return sendEmbedPages(message, pages);
 }
-
-const STATUS_LABELS = {
-    registration: "Registration Open",
-    registration_closed: "Registration Closed"
-};
 
 async function listTournaments(message) {
     const activeTournaments = await Tournament.find({
@@ -600,13 +1075,11 @@ async function listTournaments(message) {
         );
     }
     const lines = await Promise.all(activeTournaments.map(async tournament => {
-        const status = tournament.status === "active"
-            ? `Round ${tournament.currentRound}`
-            : STATUS_LABELS[tournament.status];
-
+        const status = describeStatus(tournament);
         const host = await formatUser(message.guild, tournament.hostId);
         return `**${tournament.name}**\n` +
             `ID: \`${tournament.id}\`\n` +
+            `Type: ${typeName(tournament)}\n` +
             `Host: ${host}\n` +
             `Players: **${tournament.players.length}/${tournament.maxPlayers}**\n` +
             `Status: ${status}`;
@@ -626,15 +1099,15 @@ async function tournamentHistory(message) {
             "No tournaments have been completed in this server yet."
         ));
     }
-
     const lines = await Promise.all(completed.map(async tournament => {
-        const winner = tournament.winner ? await formatUser(message.guild, tournament.winner) : "Unknown";
+        const winner = tournament.winner ? await formatUser(message.guild, tournament.winner) : "No winner";
         const totalPlayers = tournament.players.length + (tournament.disqualified?.length || 0);
         const completedDate = tournament.completedAt
             ? `<t:${Math.floor(tournament.completedAt / 1000)}:D>`
             : "Unknown date";
         return `**${tournament.name}**\n` +
             `ID: \`${tournament.id}\`\n` +
+            `Type: ${typeName(tournament)}\n` +
             `Winner: ${winner}\n` +
             `Players: **${totalPlayers}**\n` +
             `Completed: ${completedDate}`;
@@ -671,6 +1144,7 @@ async function disqualifyPlayer(message, args) {
     const player = await formatUser(message.guild, playerId);
     if (tournament.status === "registration" || tournament.status === "registration_closed") {
         tournament.players = tournament.players.filter(p => p !== playerId);
+        removePlayerMode(tournament, playerId);
         tournament.disqualified.push(playerId);
         await saveTournament(tournament);
         await removePlayerRole(message.guild, playerId);
@@ -682,51 +1156,76 @@ async function disqualifyPlayer(message, args) {
             .setTimestamp()
         );
     }
-    const currentMatches = getRoundMatches(tournament, tournament.currentRound);
-    const playerMatch = currentMatches.find(m => m.player1 === playerId || m.player2 === playerId);
-    if (!playerMatch) {
-        return replyEmbed(message, errorEmbed("This participant does not have a match in the current round."));
+    const activeMatches = getActiveMatches(tournament);
+    const playerMatches = activeMatches.filter(m => m.player1 === playerId || m.player2 === playerId);
+    const pendingMatches = playerMatches.filter(m => m.status === "pending");
+    if (!isDE(tournament)) {
+        if (playerMatches.length === 0) {
+            return replyEmbed(message, errorEmbed("This participant does not have a match in the current round."));
+        }
+        const blockingMatches = pendingMatches.length === 0
+            ? playerMatches
+            : playerMatches.filter(m => m.status === "completed" && m.winner === playerId);
+        if (blockingMatches.length > 0) {
+            const blockingIds = blockingMatches.map(m => `\`${m.id}\``).join(", ");
+            return replyEmbed(message, errorEmbed(
+                `${player}'s ${blockingMatches.length > 1 ? "matches" : "match"} ${blockingIds} ${blockingMatches.length > 1 ? "have" : "has"} already been completed.\n\n` +
+                "A completed current-round match cannot be changed by disqualification."
+            ));
+        }
     }
-    if (playerMatch.status === "completed") {
-        return replyEmbed(message, errorEmbed(
-            `${player}'s match \`${playerMatch.id}\` has already been completed.\n\n` +
-            "A completed current-round match cannot be changed by disqualification."
-        ));
-    }
-    const opponentId = playerMatch.player1 === playerId ? playerMatch.player2 : playerMatch.player1;
+    const forfeits = pendingMatches.map(match => ({
+        match,
+        opponentId: match.player1 === playerId ? match.player2 : match.player1
+    }));
     tournament.disqualified.push(playerId);
     tournament.players = tournament.players.filter(p => p !== playerId);
-    playerMatch.status = "completed";
-    playerMatch.winner = opponentId || null;
-    playerMatch.resultType = "disqualification";
-    playerMatch.completedAt = Date.now();
+    for (const { match, opponentId } of forfeits) {
+        match.status = "completed";
+        match.winner = opponentId || null;
+        match.resultType = "disqualification";
+        match.completedAt = Date.now();
+    }
     await saveTournament(tournament);
     await removePlayerRole(message.guild, playerId);
-    const opponentText = opponentId
-        ? `\n\n${await formatUser(message.guild, opponentId)} automatically advances.`
-        : "";
-    await replyEmbed(message, new EmbedBuilder()
+    const opponentLines = await Promise.all(
+        forfeits
+            .filter(f => f.opponentId)
+            .map(async f => `${await formatUser(message.guild, f.opponentId)} automatically advances.`)
+    );
+    const opponentText = opponentLines.length > 0 ? `\n\n${opponentLines.join("\n")}` : "";
+    const embed = new EmbedBuilder()
         .setColor(EMBED_COLOR)
         .setTitle("Participant Disqualified")
         .setDescription(`${player} has been disqualified from **${tournament.name}**.${opponentText}`)
-        .addFields({ name: "Match", value: `\`${playerMatch.id}\``, inline: true })
-        .setTimestamp()
-    );
-    const result = await advanceTournament(tournament);
-    if (!result) return;
-    return sendAdvanceMessage(message, tournament, result);
+        .setTimestamp();
+    if (forfeits.length > 0) {
+        embed.addFields({
+            name: forfeits.length > 1 ? "Matches" : "Match",
+            value: forfeits.map(f => `\`${f.match.id}\``).join(", "),
+            inline: true
+        });
+    }
+    await replyEmbed(message, embed);
+    const events = await advanceTournament(tournament);
+    if (events.length === 0) return;
+    return sendAdvanceMessage(message, tournament, events);
 }
 
 async function swapPlayer(message, args) {
     if (args.length < 3) {
         return replyEmbed(message, errorEmbed(
-            "Usage: `!tournament swap <tournament_id> @player1 @player2`\n\nPlayer 1 is removed and Player 2 takes their place."
+            "Usage: `!tournament swap <tournament_id> @player1 @player2 [manual|td]`\n\nPlayer 1 is removed and Player 2 takes their place. Player 2 gets Player 1\'s driving mode unless one is given."
         ));
     }
     const outId = getUserIdFromMention(args[1]);
     const inId = getUserIdFromMention(args[2]);
     if (!outId || !inId) {
         return replyEmbed(message, errorEmbed("Please mention both players."));
+    }
+    const modeOverride = args[3] ? parseDriveMode(args[3]) : null;
+    if (args[3] && !modeOverride) {
+        return replyEmbed(message, errorEmbed("Driving mode must be `manual` or `td`."));
     }
     const tournament = await getTournament(message.guild.id, args[0].toUpperCase());
     if (!tournament) return replyEmbed(message, errorEmbed("Tournament not found."));
@@ -745,11 +1244,14 @@ async function swapPlayer(message, args) {
     if (!tournament.players.includes(outId)) {
         return replyEmbed(message, errorEmbed("Player 1 is not a participant in this tournament."));
     }
-    if (tournament.players.includes(inId)) {
+    if (tournament.status !== "active" && tournament.players.includes(inId)) {
         return replyEmbed(message, errorEmbed("Player 2 is already registered in this tournament."));
     }
     if (tournament.disqualified?.includes(inId)) {
         return replyEmbed(message, errorEmbed("Player 2 has been disqualified from this tournament and cannot be added."));
+    }
+    if (!tournament.players.includes(inId) && await isTournamentBanned(message.guild.id, inId)) {
+        return replyEmbed(message, errorEmbed("Player 2 is banned from tournaments and cannot be added."));
     }
     const inMember = await message.guild.members.fetch(inId).catch(() => null);
     if (!inMember) {
@@ -760,15 +1262,31 @@ async function swapPlayer(message, args) {
     }
     let affectedMatch = null;
     if (tournament.status === "active") {
-        const currentMatches = getRoundMatches(tournament, tournament.currentRound);
-        const playerMatch = currentMatches.find(m => m.player1 === outId || m.player2 === outId);
+        const activeMatches = getActiveMatches(tournament);
+        const hasOut = m => m.player1 === outId || m.player2 === outId;
+        const playerMatch = activeMatches.find(m => m.status === "pending" && hasOut(m)) || activeMatches.find(hasOut);
         if (!playerMatch) {
-            return replyEmbed(message, errorEmbed("Player 1 does not have a match in the current round."));
+            return replyEmbed(message, errorEmbed(
+                isDE(tournament)
+                    ? "Player 1 does not have a match in an active round."
+                    : "Player 1 does not have a match in the current round."
+            ));
         }
         if (playerMatch.status === "completed" && playerMatch.resultType !== "bye") {
             return replyEmbed(message, errorEmbed(
                 `Match \`${playerMatch.id}\` has already been completed.\n\n` +
                 "A completed match cannot be changed by a swap."
+            ));
+        }
+        if (playerMatch.player1 === inId || playerMatch.player2 === inId) {
+            return replyEmbed(message, errorEmbed("Player 2 is already in that match."));
+        }
+        const doubleBooked = activeMatches.find(m =>
+            m.id !== playerMatch.id && m.status === "pending" && (m.player1 === inId || m.player2 === inId)
+        );
+        if (doubleBooked) {
+            return replyEmbed(message, errorEmbed(
+                `Player 2 is already playing in match \`${doubleBooked.id}\` and cannot be booked into another match at the same time.`
             ));
         }
         if (playerMatch.player1 === outId) {
@@ -781,7 +1299,15 @@ async function swapPlayer(message, args) {
         }
         affectedMatch = playerMatch;
     }
-    tournament.players = tournament.players.map(p => p === outId ? inId : p);
+    const outMode = getPlayerMode(tournament, outId);
+    if (tournament.players.includes(inId)) {
+        tournament.players = tournament.players.filter(p => p !== outId);
+        removePlayerMode(tournament, outId);
+    } else {
+        tournament.players = tournament.players.map(p => p === outId ? inId : p);
+        removePlayerMode(tournament, outId);
+        setPlayerMode(tournament, inId, modeOverride || outMode);
+    }
     await saveTournament(tournament);
     await removePlayerRole(message.guild, outId);
     await addPlayerRole(message.guild, inId);
@@ -796,9 +1322,60 @@ async function swapPlayer(message, args) {
         )
         .setTimestamp();
     if (affectedMatch) {
-        embed.addFields({ name: "Updated Match", value: await formatMatch(message.guild, affectedMatch), inline: false });
+        embed.addFields({
+            name: `Updated Match (${roundLabel(tournament, getBracket(affectedMatch), affectedMatch.round)})`,
+            value: await formatMatch(message.guild, affectedMatch, tournament),
+            inline: false
+        });
     }
     return replyEmbed(message, embed);
+}
+
+async function randomLoser(message, args) {
+    if (!args[0]) {
+        return replyEmbed(message, errorEmbed("Usage: `!tournament randomloser <tournament_id> [round]`"));
+    }
+    const tournament = await getTournament(message.guild.id, args[0].toUpperCase());
+    if (!tournament) return replyEmbed(message, errorEmbed("Tournament not found."));
+    if (tournament.hostId !== message.author.id) {
+        return replyEmbed(message, errorEmbed("Only the tournament host can pick a random loser."));
+    }
+    if (isDE(tournament)) {
+        return replyEmbed(message, errorEmbed("Random loser is only available for single elimination tournaments."));
+    }
+    if (tournament.matches.length === 0) {
+        return replyEmbed(message, errorEmbed("This tournament has no matches yet."));
+    }
+    let round = tournament.currentRound;
+    if (args[1] !== undefined) {
+        round = Number(args[1]);
+        if (!Number.isInteger(round) || round < 1) {
+            return replyEmbed(message, errorEmbed("Round must be a whole number of at least 1."));
+        }
+    }
+    const losers = [];
+    for (const match of getRoundMatches(tournament, round)) {
+        if (match.status !== "completed" || match.resultType !== "normal") continue;
+        const loserId = match.player1 === match.winner ? match.player2 : match.player1;
+        if (!loserId || tournament.disqualified?.includes(loserId)) continue;
+        losers.push({ playerId: loserId, matchId: match.id });
+    }
+    if (losers.length === 0) {
+        return replyEmbed(message, errorEmbed(`There are no losers to pick from in Round ${round} yet.`));
+    }
+    const pick = losers[Math.floor(Math.random() * losers.length)];
+    const loser = await formatUser(message.guild, pick.playerId);
+    return replyEmbed(message, new EmbedBuilder()
+        .setColor(EMBED_COLOR)
+        .setTitle("Random Loser")
+        .setDescription(`**${tournament.name}** - Round ${round}`)
+        .addFields(
+            { name: "Picked", value: loser, inline: false },
+            { name: "Lost In Match", value: `\`${pick.matchId}\``, inline: true },
+            { name: "Pool Size", value: `${losers.length}`, inline: true }
+        )
+        .setTimestamp()
+    );
 }
 
 async function myMatch(message, args) {
@@ -810,19 +1387,23 @@ async function myMatch(message, args) {
     if (tournament.status !== "active") {
         return replyEmbed(message, errorEmbed("This tournament is not currently active."));
     }
-    const currentMatches = getRoundMatches(tournament, tournament.currentRound);
-    const match = currentMatches.find(m => m.player1 === message.author.id || m.player2 === message.author.id);
-    if (!match) {
+    const matches = getActiveMatches(tournament)
+        .filter(m => m.player1 === message.author.id || m.player2 === message.author.id);
+    if (matches.length === 0) {
         return replyEmbed(message, infoEmbed(
             "No Match Found",
-            `You don't have a match in the current round of **${tournament.name}**.`
+            isDE(tournament)
+                ? `You don't have a match in an active round of **${tournament.name}** right now.`
+                : `You don't have a match in the current round of **${tournament.name}**.`
         ));
     }
+    const formattedMatches = await Promise.all(matches.map(async match =>
+        `**${roundLabel(tournament, getBracket(match), match.round)}**\n${await formatMatch(message.guild, match, tournament)}`
+    ));
     return replyEmbed(message, new EmbedBuilder()
         .setColor(EMBED_COLOR)
-        .setTitle(`Your Match - ${tournament.name}`)
-        .setDescription(await formatMatch(message.guild, match))
-        .addFields({ name: "Round", value: `${match.round}`, inline: true })
+        .setTitle(`${matches.length > 1 ? "Your Matches" : "Your Match"} - ${tournament.name}`)
+        .setDescription(formattedMatches.join("\n\n"))
         .setTimestamp()
     );
 }
@@ -844,11 +1425,16 @@ async function startTournament(message, args) {
     }
     tournament.status = "active";
     tournament.startedAt = Date.now();
-    await saveTournament(tournament);
     const matches = await createRound(tournament, tournament.players, 1);
-    const lines = await Promise.all(matches.map(match => formatMatch(message.guild, match)));
-    const pages = buildPagesFromLines(lines, `${tournament.name} - Round 1`);
-    pages[0].description = `**Players:** ${tournament.players.length}\n**Bracket:** Randomized\n\n${pages[0].description}`;
+    await saveTournament(tournament);
+    const lines = await Promise.all(matches.map(match => formatMatch(message.guild, match, tournament)));
+    const pages = buildPagesFromLines(lines, `${tournament.name} - ${roundLabel(tournament, "W", 1)}`);
+    pages[0].description =
+        `**Format:** ${typeName(tournament)}\n**Players:** ${tournament.players.length}\n**Bracket:** Randomized (same driving mode matched first)\n\n${pages[0].description}`;
+    if (isDE(tournament)) {
+        pages[pages.length - 1].description +=
+            "\n\nLosers bracket rounds are generated automatically as winners bracket rounds finish.";
+    }
     pages[pages.length - 1].description += "\n\nHost: use `!match result <match_id> @winner` when a match finishes.";
     return sendEmbedPages(message, pages);
 }
@@ -868,18 +1454,56 @@ async function cancelTournament(message, args) {
     tournament.status = "cancelled";
     tournament.cancelledAt = Date.now();
     await saveTournament(tournament);
-    return replyEmbed(message, new EmbedBuilder()
+    await replyEmbed(message, new EmbedBuilder()
         .setColor(EMBED_COLOR)
         .setTitle("Tournament Cancelled")
         .setDescription(`**${tournament.name}** has been cancelled.`)
         .addFields({ name: "Tournament ID", value: `\`${tournament.id}\``, inline: true })
         .setTimestamp()
     );
+    return removeTournamentRoles(message.guild, tournament);
+}
+
+async function banPlayer(message, args) {
+    if (!canManageBans(message.member)) {
+        return replyEmbed(message, errorEmbed("You need the **Administrator** permission to ban players from tournaments."));
+    }
+    if (!args[0]) {
+        return replyEmbed(message, errorEmbed("Usage: `!tournament ban @player`"));
+    }
+    const userId = parseUserId(args[0]);
+    if (!userId) return replyEmbed(message, errorEmbed("Please mention a valid Discord user."));
+    const user = await formatUser(message.guild, userId);
+    if (await isTournamentBanned(message.guild.id, userId)) {
+        return replyEmbed(message, errorEmbed(`${user} is already banned from tournaments.`));
+    }
+    await TournamentBan.create({ guildId: message.guild.id, userId, bannedBy: message.author.id });
+    return replyEmbed(message, successEmbed(
+        "Player Banned",
+        `${user} can no longer register for tournaments.\n\nTournaments they are already in are not affected.`
+    ));
+}
+
+async function unbanPlayer(message, args) {
+    if (!canManageBans(message.member)) {
+        return replyEmbed(message, errorEmbed("You need the **Administrator** permission to unban players from tournaments."));
+    }
+    if (!args[0]) {
+        return replyEmbed(message, errorEmbed("Usage: `!tournament unban @player`"));
+    }
+    const userId = parseUserId(args[0]);
+    if (!userId) return replyEmbed(message, errorEmbed("Please mention a valid Discord user."));
+    const user = await formatUser(message.guild, userId);
+    const { deletedCount } = await TournamentBan.deleteOne({ guildId: message.guild.id, userId });
+    if (deletedCount === 0) {
+        return replyEmbed(message, errorEmbed(`${user} is not banned from tournaments.`));
+    }
+    return replyEmbed(message, successEmbed("Player Unbanned", `${user} can register for tournaments again.`));
 }
 
 async function purgeTournaments(message) {
-    if (!message.member.permissions.has(PermissionFlagsBits.ManageGuild)) {
-        return replyEmbed(message, errorEmbed("You need the **Manage Server** permission to purge tournaments."));
+    if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) {
+        return replyEmbed(message, errorEmbed("You need the **Administrator** permission to purge tournaments."));
     }
     const { deletedCount } = await Tournament.deleteMany({
         guildId: message.guild.id,
@@ -910,13 +1534,13 @@ async function showBrackets(message, args) {
         const lines = tournament.players.length > 0
             ? tournament.players.map((player, i) => {
                 const isDQ = tournament.disqualified?.includes(player);
-                return `${i + 1}. ${usernames[i]}${isDQ ? " **Disqualified**" : ""}`;
+                return `${i + 1}. ${usernames[i]}${modeTag(tournament, player)}${isDQ ? " **Disqualified**" : ""}`;
             })
             : ["No players registered yet."];
         const status = STATUS_LABELS[tournament.status];
         pages.push(...buildPagesFromLines(lines, `${tournament.name} - Participants`));
         pages[0].description =
-            `**ID:** \`${tournament.id}\`\n**Host:** ${host}\n**Status:** ${status}\n` +
+            `**ID:** \`${tournament.id}\`\n**Type:** ${typeName(tournament)}\n**Host:** ${host}\n**Status:** ${status}\n` +
             `**Players:** ${tournament.players.length}/${tournament.maxPlayers}\n\n${pages[0].description}`;
         return sendEmbedPages(message, pages);
     }
@@ -927,34 +1551,44 @@ async function showBrackets(message, args) {
             .setDescription("This tournament has been cancelled.")
             .addFields(
                 { name: "Tournament ID", value: `\`${tournament.id}\``, inline: true },
+                { name: "Type", value: typeName(tournament), inline: true },
                 { name: "Host", value: host, inline: true }
             )
             .setTimestamp()
         );
     }
-    const rounds = {};
+    const groups = new Map();
     for (const match of tournament.matches) {
-        (rounds[match.round] ??= []).push(match);
+        const bracket = getBracket(match);
+        const key = `${bracket}:${match.round}`;
+        if (!groups.has(key)) groups.set(key, { bracket, round: match.round, matches: [] });
+        groups.get(key).matches.push(match);
     }
-    const sortedRounds = Object.keys(rounds).sort((a, b) => Number(a) - Number(b));
-    for (const round of sortedRounds) {
-        const roundLines = await Promise.all(rounds[round].map(match => formatMatch(message.guild, match)));
-        pages.push(...buildPagesFromLines(roundLines, `${tournament.name} - Round ${round}`));
+    const bracketOrder = { W: 0, L: 1, GF: 2 };
+    const sortedGroups = [...groups.values()].sort((a, b) =>
+        bracketOrder[a.bracket] - bracketOrder[b.bracket] || a.round - b.round
+    );
+    for (const group of sortedGroups) {
+        const roundLines = await Promise.all(group.matches.map(match => formatMatch(message.guild, match, tournament)));
+        pages.push(...buildPagesFromLines(
+            roundLines,
+            `${tournament.name} - ${roundLabel(tournament, group.bracket, group.round)}`
+        ));
     }
     if (tournament.status === "completed") {
-        const winner = tournament.winner ? await formatUser(message.guild, tournament.winner) : "Unknown";
+        const winner = tournament.winner ? await formatUser(message.guild, tournament.winner) : "No winner";
         pages.unshift({
             title: `${tournament.name} - Tournament Complete`,
             description:
-                `**Tournament ID:** \`${tournament.id}\`\n**Host:** ${host}\n**Status:** Completed\n\n` +
+                `**Tournament ID:** \`${tournament.id}\`\n**Type:** ${typeName(tournament)}\n**Host:** ${host}\n**Status:** Completed\n\n` +
                 `**Winner:** ${winner}`
         });
     } else {
         pages.unshift({
             title: `${tournament.name} - Brackets`,
             description:
-                `**Tournament ID:** \`${tournament.id}\`\n**Host:** ${host}\n` +
-                `**Status:** Round ${tournament.currentRound}\n` +
+                `**Tournament ID:** \`${tournament.id}\`\n**Type:** ${typeName(tournament)}\n**Host:** ${host}\n` +
+                `**Status:** ${describeStatus(tournament)}\n` +
                 `**Players:** ${tournament.players.length}/${tournament.maxPlayers}`
         });
     }
@@ -968,26 +1602,55 @@ async function findMatch(guildId, matchId) {
     return match ? { tournament, match } : null;
 }
 
-async function sendAdvanceMessage(message, tournament, result) {
-    if (result.type === "winner") {
-        const winner = await formatUser(message.guild, result.winner);
-        return replyEmbed(message, new EmbedBuilder()
-            .setColor(EMBED_COLOR)
-            .setTitle("Tournament Complete!")
-            .setDescription(`**${tournament.name}** has been completed.`)
-            .addFields(
-                { name: "Winner", value: winner, inline: false },
-                { name: "Tournament ID", value: `\`${tournament.id}\``, inline: true }
-            )
-            .setTimestamp()
-        );
+async function sendAdvanceMessage(message, tournament, events) {
+    let ended = false;
+    for (const event of events) {
+        if (event.type === "winner") {
+            const winner = await formatUser(message.guild, event.winner);
+            await replyEmbed(message, new EmbedBuilder()
+                .setColor(EMBED_COLOR)
+                .setTitle("Tournament Complete!")
+                .setDescription(`**${tournament.name}** has been completed.`)
+                .addFields(
+                    { name: "Winner", value: winner, inline: false },
+                    { name: "Type", value: typeName(tournament), inline: true },
+                    { name: "Tournament ID", value: `\`${tournament.id}\``, inline: true }
+                )
+                .setTimestamp()
+            );
+            ended = true;
+        } else if (event.type === "noWinner") {
+            await replyEmbed(message, new EmbedBuilder()
+                .setColor(EMBED_COLOR)
+                .setTitle("Tournament Complete!")
+                .setDescription(`**${tournament.name}** has ended with no winner because every remaining player was disqualified.`)
+                .addFields({ name: "Tournament ID", value: `\`${tournament.id}\``, inline: true })
+                .setTimestamp()
+            );
+            ended = true;
+        } else if (event.type === "nextRound") {
+            const label = roundLabel(tournament, event.bracket, event.round);
+            const lines = await Promise.all(event.matches.map(match => formatMatch(message.guild, match, tournament)));
+            const pages = buildPagesFromLines(lines, `${tournament.name} - ${label}`);
+            let intro;
+            if (event.bracket === "GF") {
+                intro = event.note
+                    ? `**${label} is starting!**\n${event.note}`
+                    : `**The ${label} is set!** Winners Bracket champion vs Losers Bracket champion.`;
+            } else if (event.bracket === "L") {
+                intro = `**${label} is now ready!**`;
+            } else {
+                intro = `**${label} is starting!**`;
+            }
+            pages[0].description = `${intro}\n\n${pages[0].description}`;
+            if (event.matches.some(m => m.status === "pending")) {
+                pages[pages.length - 1].description += "\n\nHost: use `!match result <match_id> @winner` when a match finishes.";
+            }
+            await sendEmbedPages(message, pages);
+        }
     }
-    if (result.type === "nextRound") {
-        const lines = await Promise.all(result.matches.map(match => formatMatch(message.guild, match)));
-        const pages = buildPagesFromLines(lines, `${tournament.name} - Round ${result.round}`);
-        pages[0].description = `**Round ${result.round} is starting!**\n\n${pages[0].description}`;
-        pages[pages.length - 1].description += "\n\nHost: use `!match result <match_id> @winner` when a match finishes.";
-        return sendEmbedPages(message, pages);
+    if (ended) {
+        return removeTournamentRoles(message.guild, tournament);
     }
 }
 
@@ -1007,9 +1670,12 @@ async function matchResult(message, args) {
     if (tournament.status !== "active") {
         return replyEmbed(message, errorEmbed("This tournament is not currently active."));
     }
-    if (match.round !== tournament.currentRound) {
+    const label = roundLabel(tournament, getBracket(match), match.round);
+    if (!isMatchActive(tournament, match)) {
         return replyEmbed(message, errorEmbed(
-            `This match belongs to Round ${match.round}.\n\nThe current round is Round ${tournament.currentRound}.`
+            isDE(tournament)
+                ? `This match belongs to **${label}**, which is no longer an active round.`
+                : `This match belongs to Round ${match.round}.\n\nThe current round is Round ${tournament.currentRound}.`
         ));
     }
     if (match.status === "completed") {
@@ -1035,13 +1701,13 @@ async function matchResult(message, args) {
         .setDescription(`Match \`${matchId}\` has been completed.`)
         .addFields(
             { name: "Winner", value: winner, inline: false },
-            { name: "Round", value: `${match.round}`, inline: true }
+            { name: isDE(tournament) ? "Stage" : "Round", value: isDE(tournament) ? label : `${match.round}`, inline: true }
         )
         .setTimestamp()
     );
-    const result = await advanceTournament(tournament);
-    if (!result) return;
-    return sendAdvanceMessage(message, tournament, result);
+    const events = await advanceTournament(tournament);
+    if (events.length === 0) return;
+    return sendAdvanceMessage(message, tournament, events);
 }
 
 async function restartMatch(message, args) {
@@ -1056,10 +1722,13 @@ async function restartMatch(message, args) {
     if (tournament.status !== "active") {
         return replyEmbed(message, errorEmbed("This tournament is not currently active."));
     }
-    if (match.round !== tournament.currentRound) {
+    if (!isMatchActive(tournament, match)) {
+        const label = roundLabel(tournament, getBracket(match), match.round);
         return replyEmbed(message, errorEmbed(
-            `You can only restart matches from the current round.\n\n` +
-            `Match \`${matchId}\` is from Round ${match.round}.\nCurrent round: Round ${tournament.currentRound}.`
+            isDE(tournament)
+                ? `You can only restart matches from an active round.\n\nMatch \`${matchId}\` is from **${label}**, which is no longer active.`
+                : `You can only restart matches from the current round.\n\n` +
+                `Match \`${matchId}\` is from Round ${match.round}.\nCurrent round: Round ${tournament.currentRound}.`
         ));
     }
     if (match.status !== "completed") {
@@ -1070,6 +1739,11 @@ async function restartMatch(message, args) {
     }
     if (match.resultType === "disqualification") {
         return replyEmbed(message, errorEmbed("A disqualification result cannot be restarted."));
+    }
+    if (isMatchLocked(tournament, match)) {
+        return replyEmbed(message, errorEmbed(
+            `Match \`${matchId}\` can no longer be restarted because later stages of the bracket already depend on its result.`
+        ));
     }
     match.status = "pending";
     match.winner = null;
@@ -1087,6 +1761,85 @@ async function restartMatch(message, args) {
         )
         .setTimestamp()
     );
+}
+
+async function matchDisqualify(message, args) {
+    if (!args[0]) return replyEmbed(message, errorEmbed("Usage: `!match dq <match_id>`"));
+    const matchId = args[0].toUpperCase();
+    const found = await findMatch(message.guild.id, matchId);
+    if (!found) return replyEmbed(message, errorEmbed(`Match \`${matchId}\` not found in this server.`));
+    const { tournament, match } = found;
+    if (tournament.hostId !== message.author.id) {
+        return replyEmbed(message, errorEmbed("Only the tournament host can disqualify the players of a match."));
+    }
+    if (tournament.status !== "active") {
+        return replyEmbed(message, errorEmbed("This tournament is not currently active."));
+    }
+    if (!isMatchActive(tournament, match)) {
+        const label = roundLabel(tournament, getBracket(match), match.round);
+        return replyEmbed(message, errorEmbed(
+            isDE(tournament)
+                ? `You can only disqualify the players of an active-round match.\n\nMatch \`${matchId}\` is from **${label}**, which is no longer active.`
+                : `You can only disqualify the players of a current-round match.\n\n` +
+                `Match \`${matchId}\` is from Round ${match.round}.\nCurrent round: Round ${tournament.currentRound}.`
+        ));
+    }
+    if (match.status === "completed") {
+        return replyEmbed(message, errorEmbed(`Match \`${matchId}\` already has a result and cannot be disqualified.`));
+    }
+    const dqIds = [match.player1, match.player2].filter(Boolean);
+    const activeMatches = getActiveMatches(tournament);
+    if (!isDE(tournament)) {
+        const blockingMatches = activeMatches.filter(m =>
+            m.id !== match.id && m.status === "completed" && dqIds.includes(m.winner)
+        );
+        if (blockingMatches.length > 0) {
+            const blockingIds = blockingMatches.map(m => `\`${m.id}\``).join(", ");
+            return replyEmbed(message, errorEmbed(
+                `A player in this match already won ${blockingMatches.length > 1 ? "matches" : "match"} ${blockingIds} this round.\n\n` +
+                "A completed current-round match cannot be changed by disqualification."
+            ));
+        }
+    }
+    const otherMatches = activeMatches.filter(m =>
+        m.id !== match.id && m.status === "pending" && (dqIds.includes(m.player1) || dqIds.includes(m.player2))
+    );
+    const forfeits = [match, ...otherMatches].map(m => ({
+        match: m,
+        survivorId: [m.player1, m.player2].find(p => p && !dqIds.includes(p)) || null
+    }));
+    for (const { match: forfeited, survivorId } of forfeits) {
+        forfeited.status = "completed";
+        forfeited.winner = survivorId;
+        forfeited.resultType = "disqualification";
+        forfeited.completedAt = Date.now();
+    }
+    tournament.disqualified.push(...dqIds.filter(id => !tournament.disqualified.includes(id)));
+    tournament.players = tournament.players.filter(p => !dqIds.includes(p));
+    await saveTournament(tournament);
+    for (const id of dqIds) {
+        await removePlayerRole(message.guild, id);
+    }
+    const dqUsers = await formatUsers(message.guild, dqIds);
+    const advancingLines = await Promise.all(
+        forfeits
+            .filter(f => f.survivorId)
+            .map(async f => `${await formatUser(message.guild, f.survivorId)} automatically advances.`)
+    );
+    const advancingText = advancingLines.length > 0 ? `\n\n${advancingLines.join("\n")}` : "";
+    await replyEmbed(message, new EmbedBuilder()
+        .setColor(EMBED_COLOR)
+        .setTitle("Match Disqualification")
+        .setDescription(`Both players in match \`${matchId}\` have been disqualified from **${tournament.name}**. Neither player advances.${advancingText}`)
+        .addFields(
+            { name: "Players", value: dqUsers.join(" vs "), inline: false },
+            { name: forfeits.length > 1 ? "Matches" : "Match", value: forfeits.map(f => `\`${f.match.id}\``).join(", "), inline: true }
+        )
+        .setTimestamp()
+    );
+    const events = await advanceTournament(tournament);
+    if (events.length === 0) return;
+    return sendAdvanceMessage(message, tournament, events);
 }
 
 function withGuildLock(guildId, task) {
@@ -1124,13 +1877,10 @@ function getXpAmount(member, boosts) {
 async function processLevelUp(userId, guildId, guild) {
     const stats = await UserStats.findOne({ userId, guildId }).lean();
     if (!stats) return;
-
     let currentXP = stats.xp;
     let currentLevel = stats.level;
     let requiredXP = stats.nextXP;
-
     if (!(currentXP >= requiredXP || (currentXP < 0 && currentLevel > 0))) return;
-
     while (currentXP >= requiredXP) {
         currentXP -= requiredXP;
         currentLevel += 1;
@@ -1141,13 +1891,11 @@ async function processLevelUp(userId, guildId, guild) {
         currentLevel -= 1;
         currentXP += requiredXP;
     }
-
     await UserStats.updateOne(
         { userId, guildId },
         { $set: { level: currentLevel, xp: currentXP, nextXP: requiredXP } }
     );
-
-    const channel = client.channels.cache.get('502936933471748126');
+    const channel = guild.channels.cache.get('502936933471748126');
     if (channel) {
         const member1 = await guild.members.fetch(userId).catch(() => null);
         const embed = new EmbedBuilder()
@@ -1221,7 +1969,7 @@ function stopXpInterval() {
 
 async function getBackgroundImage() {
     if (!cachedBackground) {
-        cachedBackground = await loadImage("https://wallpapercave.com/wp/wp4247363.jpg");
+        cachedBackground = await loadImage(path.join(__dirname, 'level_background.jpg'));
     }
     return cachedBackground;
 }
@@ -1232,7 +1980,9 @@ app.listen(9571, "0.0.0.0", () => {
 });
 app.post("/topgg", express.json(), async (req, res) => {
     const sig = req.headers["x-topgg-signature"];
+    if (typeof sig !== "string") return res.sendStatus(401);
     const [t, v1] = sig.split(",").map(s => s.split("=")[1]);
+    if (!t || !v1) return res.sendStatus(401);
     const expected = crypto
         .createHmac("sha256", TOPGG_WEBHOOK_SECRET)
         .update(`${t}.${JSON.stringify(req.body)}`)
@@ -1240,8 +1990,11 @@ app.post("/topgg", express.json(), async (req, res) => {
     if (expected !== v1) return res.sendStatus(401);
     const body = req.body;
     if (body.type === "vote.create") {
-        const userId = body.data.user.platform_id;
+        const userId = body.data?.user?.platform_id;
         const guildId = "498898363350253569";
+        if (!userId || !ALLOWED_OTHERS_GUILDS.has(guildId)) {
+            return res.sendStatus(200);
+        }
         try {
             const guild = client.guilds.cache.get(guildId);
             if (!guild) throw new Error(`Guild ${guildId} not in cache`);
@@ -1255,16 +2008,22 @@ app.post("/topgg", express.json(), async (req, res) => {
 });
 
 client.on('clientReady', async () => {
-    const guild = client.guilds.cache.get(INVITE_TRACK_GUILD_ID) || await client.guilds.fetch(INVITE_TRACK_GUILD_ID);
-    if (guild) {
+    if (ALLOWED_OTHERS_GUILDS.has(INVITE_TRACK_GUILD_ID)) {
         try {
-            const invites = await guild.invites.fetch();
-            guildInvites.set(guild.id, new Map(invites.map(inv => [inv.code, inv.uses])));
+            const guild = client.guilds.cache.get(INVITE_TRACK_GUILD_ID) || await client.guilds.fetch(INVITE_TRACK_GUILD_ID);
+            if (guild) {
+                try {
+                    const invites = await guild.invites.fetch();
+                    guildInvites.set(guild.id, new Map(invites.map(inv => [inv.code, inv.uses])));
+                } catch (err) {
+                    console.error('Failed to cache invites on ready:', err.message);
+                }
+                const vanity = await guild.fetchVanityData().catch(() => null);
+                if (vanity) guildVanityUses.set(guild.id, vanity.uses);
+            }
         } catch (err) {
-            console.error('Failed to cache invites on ready:', err.message);
+            console.error('Failed to fetch invite tracking guild on ready:', err.message);
         }
-        const vanity = await guild.fetchVanityData().catch(() => null);
-        if (vanity) guildVanityUses.set(guild.id, vanity.uses);
     }
     console.log('Bot is ready');
     client.user.setActivity(`Inside the AGG universe!`, { type: ActivityType.Playing });
@@ -1278,24 +2037,30 @@ client.on("messageCreate", async message => {
     await withGuildLock(message.guild.id, async () => {
         try {
             if (command === "tournament") {
+                if (!ALLOWED_TOURNEY_GUILDS.has(message.guild.id)) {
+                    return message.channel.send({ content: "This server is not authorized to use this command." });
+                }
                 const subcommand = parts.shift()?.toLowerCase();
                 if (!subcommand) {
                     return replyEmbed(message, new EmbedBuilder()
                         .setColor(EMBED_COLOR)
                         .setTitle("Tournament Commands")
                         .setDescription([
-                            "`!tournament create <max_players> <name>`",
-                            "`!tournament register <tournament_id> [@player]`",
+                            "`!tournament create <SE|DE> <max_players> <name>`",
+                            "`!tournament register <tournament_id> <manual|td> [@player]` (attach profile screenshot)",
                             "`!tournament leave <tournament_id>`",
                             "`!tournament registrationClose <tournament_id>`",
                             "`!tournament start <tournament_id>`",
                             "`!tournament list`",
                             "`!tournament participants <tournament_id>`",
                             "`!tournament disqualify <tournament_id> @player`",
-                            "`!tournament swap <tournament_id> @player1 @player2`",
+                            "`!tournament swap <tournament_id> @player1 @player2 [manual|td]`",
+                            "`!tournament randomloser <tournament_id> [round]` (SE only)",
                             "`!tournament brackets <tournament_id>`",
                             "`!tournament mymatch <tournament_id>`",
                             "`!tournament history`",
+                            "`!tournament ban @player`",
+                            "`!tournament unban @player`",
                             "`!tournament cancel <tournament_id>`",
                             "`!tournament purge`"
                         ].join("\n"))
@@ -1312,27 +2077,34 @@ client.on("messageCreate", async message => {
                     case "participants": return showParticipants(message, parts);
                     case "disqualify": return disqualifyPlayer(message, parts);
                     case "swap": return swapPlayer(message, parts);
+                    case "randomloser": return randomLoser(message, parts);
                     case "brackets": return showBrackets(message, parts);
                     case "mymatch": return myMatch(message, parts);
                     case "history": return tournamentHistory(message);
+                    case "ban": return banPlayer(message, parts);
+                    case "unban": return unbanPlayer(message, parts);
                     case "cancel": return cancelTournament(message, parts);
                     case "purge": return purgeTournaments(message);
                     default: return replyEmbed(message, errorEmbed("Unknown tournament command."));
                 }
             }
             if (command === "match") {
+                if (!ALLOWED_TOURNEY_GUILDS.has(message.guild.id)) {
+                    return message.channel.send({ content: "This server is not authorized to use this command." });
+                }
                 const subcommand = parts.shift()?.toLowerCase();
                 if (!subcommand) {
                     return replyEmbed(message, new EmbedBuilder()
                         .setColor(EMBED_COLOR)
                         .setTitle("Match Commands")
-                        .setDescription(["`!match result <match_id> @winner`", "`!match restart <match_id>`"].join("\n"))
+                        .setDescription(["`!match result <match_id> @winner`", "`!match restart <match_id>`", "`!match dq <match_id>`"].join("\n"))
                         .setTimestamp()
                     );
                 }
                 switch (subcommand) {
                     case "result": return matchResult(message, parts);
                     case "restart": return restartMatch(message, parts);
+                    case "dq": return matchDisqualify(message, parts);
                     default: return replyEmbed(message, errorEmbed("Unknown match command."));
                 }
             }
@@ -1347,6 +2119,7 @@ client.on("messageCreate", async (message) => {
     if (!message.inGuild()) return;
     if (message.author.bot) return;
     if (!message.member) return;
+    if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) return;
     const TRAP_CHANNEL_ID = "1523244497268506714";
     const IMMUNE_ROLES = new Set([
         "498899750662438937",
@@ -1379,7 +2152,9 @@ client.on("messageCreate", async (message) => {
 
 client.on("messageCreate", async message => {
     if (message.author.bot) return;
+    if (!message.guild) return;
     if (message.content === "<@784671168673873952>" || message.content === "<@!784671168673873952>") {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id) && !ALLOWED_TOURNEY_GUILDS.has(message.guild.id)) return;
         return message.channel.send('I am here!');
     } else if (message.content.startsWith("!eval")) {
         let owners = ["504635146553524234"];
@@ -1403,6 +2178,9 @@ client.on("messageCreate", async message => {
             await message.channel.send(`\`ERROR\` \`\`\`xl\n${truncate(clean(String(err)))}\n\`\`\``).catch(() => { });
         }
     } else if (message.content == '!trialsinfo') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (message.guild.id === "498898363350253569" &&
             (message.member.roles.cache.has('498898597681561620') ||
                 message.member.roles.cache.has('530279836451864586') ||
@@ -1415,6 +2193,9 @@ client.on("messageCreate", async message => {
             message.channel.send({ embeds: [embed] });
         }
     } else if (message.content == '!eventmanagersinfo') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (message.guild.id === "498898363350253569" &&
             (message.member.roles.cache.has('498898597681561620') ||
                 message.member.roles.cache.has('530279836451864586') ||
@@ -1427,6 +2208,9 @@ client.on("messageCreate", async message => {
             message.channel.send({ embeds: [embed] });
         }
     } else if (message.content == '!modinfo') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (message.guild.id === "498898363350253569" &&
             (message.member.roles.cache.has('498898597681561620') ||
                 message.member.roles.cache.has('530279836451864586') ||
@@ -1439,6 +2223,9 @@ client.on("messageCreate", async message => {
             message.channel.send({ embeds: [embed] });
         }
     } else if (message.content == '!gamingmanagersinfo') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (message.guild.id === "498898363350253569" &&
             (message.member.roles.cache.has('498898597681561620') ||
                 message.member.roles.cache.has('530279836451864586') ||
@@ -1451,6 +2238,9 @@ client.on("messageCreate", async message => {
             message.channel.send({ embeds: [embed] });
         }
     } else if (message.content.startsWith('!level') || message.content.startsWith('!rank')) {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         let user = message.mentions.users.first() || message.author;
         const [stats, leaderboard, bg, av] = await Promise.all([
             UserStats.findOne({ userId: user.id, guildId: message.guild.id }).lean(),
@@ -1549,6 +2339,9 @@ client.on("messageCreate", async message => {
         const attachment = new AttachmentBuilder(canvas.toBuffer(), { name: 'level.png' });
         message.channel.send({ files: [attachment] });
     } else if (message.content.startsWith("!addXP")) {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         const prefix = '!';
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         const user = message.mentions.users.first();
@@ -1563,6 +2356,9 @@ client.on("messageCreate", async message => {
         await processLevelUp(userId, guildId, message.guild);
         message.channel.send(`Gave ${args[2]}XP to ${user.username}.`);
     } else if (message.content.startsWith("!removeXP")) {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         const prefix = '!';
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         const user = message.mentions.users.first();
@@ -1577,28 +2373,46 @@ client.on("messageCreate", async message => {
         await processLevelUp(userId, guildId, message.guild);
         message.channel.send(`Removed ${args[2]}XP from ${user.username}.`);
     } else if (message.content.startsWith("!reset")) {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         const user = message.mentions.users.first();
         if (!user) return message.channel.send("Invalid User");
         await UserStats.deleteOne({ userId: user.id, guildId: message.guild.id });
         message.channel.send(`Resetted ${user.username}.`);
     } else if (message.content == "!enable-boost") {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         await setXPBoost(message.guild.id, true);
         message.channel.send("Successfully enabled 3x boost.");
     } else if (message.content == "!disable-boost") {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         await setXPBoost(message.guild.id, false);
         message.channel.send("Successfully disabled 3x boost.");
     } else if (message.content == "!enable-ping") {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         await setGhostPing(message.guild.id, true);
         message.channel.send("Successfully enabled event channel ghost ping.");
     } else if (message.content == "!disable-ping") {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         await setGhostPing(message.guild.id, false);
         message.channel.send("Successfully disabled event channel ghost ping.");
     } else if (message.content == '!leaderboard' || message.content == '!lb') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         const leaderboard = await getLeaderboard(message.guild.id);
         if (leaderboard.length === 0)
             return message.channel.send('No leaderboard data yet!');
@@ -1654,6 +2468,9 @@ client.on("messageCreate", async message => {
             await lbMessage.reactions.removeAll().catch(() => { });
         });
     } else if (message.content === '!cleanupleaderboard') {
+        if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) {
+            return message.channel.send({ content: "This server is not authorized to use this command." });
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.Administrator)) return;
         const leaderboard = await getLeaderboard(message.guild.id);
         if (leaderboard.length === 0)
@@ -1674,6 +2491,8 @@ client.on("messageCreate", async message => {
 });
 
 client.on('messageCreate', async message => {
+    if (!message.guild) return;
+    if (!ALLOWED_OTHERS_GUILDS.has(message.guild.id)) return;
     if (message.author.bot) return;
     const excludedChannels = ["499533661771792406", "503614955472420878", "540467584126943243",
         "498911483531624467", "525607058121162762", "502052026486751233"];
@@ -1699,6 +2518,7 @@ client.on('messageCreate', async message => {
 });
 
 client.on("voiceStateUpdate", (oldState, newState) => {
+    if (!ALLOWED_OTHERS_GUILDS.has(newState.guild.id)) return;
     const member = newState.member || oldState.member;
     if (!member) return;
     if (isEligible(newState, member)) {
@@ -1717,6 +2537,7 @@ client.on("voiceStateUpdate", (oldState, newState) => {
 });
 
 client.on('inviteCreate', invite => {
+    if (!ALLOWED_OTHERS_GUILDS.has(invite.guild.id)) return;
     if (invite.guild.id !== INVITE_TRACK_GUILD_ID) return;
     const invites = guildInvites.get(invite.guild.id) || new Map();
     invites.set(invite.code, invite.uses);
@@ -1724,12 +2545,14 @@ client.on('inviteCreate', invite => {
 });
 
 client.on('inviteDelete', invite => {
+    if (!ALLOWED_OTHERS_GUILDS.has(invite.guild.id)) return;
     if (invite.guild.id !== INVITE_TRACK_GUILD_ID) return;
     const invites = guildInvites.get(invite.guild.id);
     if (invites) invites.delete(invite.code);
 });
 
 client.on('guildMemberAdd', async member => {
+    if (!ALLOWED_OTHERS_GUILDS.has(member.guild.id)) return;
     if (member.guild.id === TARGET_GUILD_ID) {
         const usernameLower = member.user.username.toLowerCase();
         const hasNoKeyboardChars = !KEYBOARD_CHARS_REGEX.test(member.user.username);
@@ -1811,10 +2634,14 @@ client.on('guildMemberAdd', async member => {
 });
 
 client.on('guildMemberRemove', async member => {
+    if (!ALLOWED_OTHERS_GUILDS.has(member.guild.id)) return;
     await UserStats.deleteOne({ userId: member.id, guildId: member.guild.id });
 });
 
 (async () => {
+    if (!DISCORD_TOKEN || !MONGODB_URI || !TOPGG_WEBHOOK_SECRET) {
+        throw new Error("Missing environment variables. Set DISCORD_TOKEN, MONGODB_URI and TOPGG_WEBHOOK_SECRET.");
+    }
     await mongoose.connect(MONGODB_URI);
     console.log("Connected to MongoDB.");
 
